@@ -7,18 +7,741 @@ const business=z.object({...contact,businessName:str(150),tagline:str(150),logoU
 const line=z.object({productId:id.nullable().optional().default(null),name:z.string().trim().min(1).max(200),description:str(1000),hsnSac:str(8),quantity:z.number(),unit:z.string().min(1).max(40),unitPrice:z.number(),discountRateBps:rate.default(0),taxRateBps:rate.default(0),position:z.number().int().min(0).optional()});
 const invoice=z.object({customerId:id,issueDate:z.string(),dueDate:z.string(),currency:z.literal('INR').default('INR'),template:template.default('classic'),taxMode:z.enum(['none','standard','intra_state','inter_state']).default('none'),placeOfSupply:str(100),purchaseOrderNumber:str(150),notes:str(2000),terms:str(2000),items:z.array(line).min(1).max(100)});
 const payment=z.object({amount:z.number().int().positive().safe(),paymentDate:z.string(),method:z.enum(['cash','upi','bank_transfer','card','cheque','other']),reference:str(150),notes:str(1000)});
-export function controllers(db){
- const parse=r=>({...JSON.parse(r.data),id:r.id,createdAt:r.createdAt,updatedAt:r.updatedAt});
- const owned=(table,u,i)=>{const r=db.prepare(`SELECT * FROM ${table} WHERE id=? AND userId=?`).get(i,u);if(!r)fail('Record not found',404);return r;};
- const getBusiness=u=>{const r=db.prepare('SELECT * FROM businesses WHERE userId=?').get(u);return {...business.parse(JSON.parse(r.profile)),id:r.id,userId:u,updatedAt:r.updatedAt};};
- const crud=(table,schema)=>({list:u=>db.prepare(`SELECT * FROM ${table} WHERE userId=? ORDER BY id DESC`).all(u).map(parse),get:(u,i)=>parse(owned(table,u,i)),create(u,b){const v=schema.parse(b);const i=Number(db.prepare(`INSERT INTO ${table}(userId,data) VALUES(?,?)`).run(u,JSON.stringify(v)).lastInsertRowid);return parse(owned(table,u,i));},update(u,i,b){const r=owned(table,u,i);const v=schema.parse({...JSON.parse(r.data),...b});db.prepare(`UPDATE ${table} SET data=?,updatedAt=CURRENT_TIMESTAMP WHERE id=? AND userId=?`).run(JSON.stringify(v),i,u);return parse(owned(table,u,i));},remove(u,i){owned(table,u,i);try{db.prepare(`DELETE FROM ${table} WHERE id=? AND userId=?`).run(i,u);}catch(e){if(e.code==='SQLITE_CONSTRAINT_FOREIGNKEY')fail('Record is linked to an invoice',409);throw e;}return {id:i};}});
- const customers=crud('customers',customer),products=crud('products',product);
- const getInvoice=(u,i)=>{const r=owned('invoices',u,i),v=JSON.parse(r.data),items=db.prepare('SELECT * FROM invoice_items WHERE invoiceId=? ORDER BY position,id').all(i).map(x=>({...JSON.parse(x.data),id:x.id}));const amountPaid=db.prepare('SELECT COALESCE(SUM(amount),0) AS n FROM payments WHERE invoiceId=?').get(i).n;const balanceDue=v.total-amountPaid;const c=r.status==='issued'?v.customerSnapshot:customers.get(u,r.customerId);return {...v,id:r.id,customerId:r.customerId,invoiceNumber:r.invoiceNumber,status:r.status,createdAt:r.createdAt,updatedAt:r.updatedAt,issuedAt:r.issuedAt,items,customerName:c?.name||'',customerEmail:c?.email||'',amountPaid,balanceDue,paymentStatus:balanceDue===0&&r.status==='issued'?'paid':amountPaid>0?'partial':'unpaid',isOverdue:r.status==='issued'&&balanceDue>0&&v.dueDate<today()};};
- const listInvoices=u=>db.prepare('SELECT id FROM invoices WHERE userId=? ORDER BY id DESC').all(u).map(r=>getInvoice(u,r.id));
- const save=(u,i,b)=>db.transaction(()=>{if(i&&owned('invoices',u,i).status!=='draft')fail('Issued invoices cannot be edited',409);const v=invoice.parse(b);date(v.issueDate);date(v.dueDate);if(v.dueDate<v.issueDate)fail('Due date precedes issue date');customers.get(u,v.customerId);v.items.forEach(x=>{if(x.productId)products.get(u,x.productId);});const {items,...totals}=calculate(v.items,v.taxMode);const {items:ignored,...meta}=v;const data=JSON.stringify({...meta,...totals});if(i){db.prepare('UPDATE invoices SET customerId=?,data=?,updatedAt=CURRENT_TIMESTAMP WHERE id=?').run(v.customerId,data,i);db.prepare('DELETE FROM invoice_items WHERE invoiceId=?').run(i);}else i=Number(db.prepare('INSERT INTO invoices(userId,customerId,data) VALUES(?,?,?)').run(u,v.customerId,data).lastInsertRowid);const insert=db.prepare('INSERT INTO invoice_items(invoiceId,productId,position,data) VALUES(?,?,?,?)');items.forEach((x,j)=>insert.run(i,x.productId,j,JSON.stringify({...x,position:j})));return getInvoice(u,i);}).immediate();
- const issue=(u,i)=>db.transaction(()=>{const v=getInvoice(u,i);if(v.status==='issued')return v;const b=getBusiness(u),c=customers.get(u,v.customerId);if(!b.businessName||v.total<=0)fail('Business name and positive invoice total required');if(['intra_state','inter_state'].includes(v.taxMode)&&(!b.gstin||!v.placeOfSupply||v.items.some(x=>!/^\d{4}(\d{2}){0,2}$/.test(x.hsnSac))))fail('GSTIN, place of supply and valid HSN/SAC required');db.prepare('UPDATE businesses SET sequence=sequence+1 WHERE userId=?').run(u);const seq=db.prepare('SELECT sequence FROM businesses WHERE userId=?').get(u).sequence;const number=`${b.invoicePrefix}-${v.issueDate.slice(0,4)}-${String(seq).padStart(4,'0')}`;const r=owned('invoices',u,i);db.prepare("UPDATE invoices SET status='issued',invoiceNumber=?,data=?,issuedAt=CURRENT_TIMESTAMP,updatedAt=CURRENT_TIMESTAMP WHERE id=?").run(number,JSON.stringify({...JSON.parse(r.data),businessSnapshot:b,customerSnapshot:c}),i);return getInvoice(u,i);}).immediate();
- const listPayments=(u,i)=>{if(i)owned('invoices',u,i);return db.prepare(`SELECT p.*,i.invoiceNumber,i.customerId,i.data AS invoiceData FROM payments p JOIN invoices i ON i.id=p.invoiceId WHERE i.userId=? ${i?'AND i.id=?':''} ORDER BY p.paymentDate DESC,p.id DESC`).all(...(i?[u,i]:[u])).map(({invoiceData,requestKey,...p})=>({...p,customerName:JSON.parse(invoiceData).customerSnapshot?.name||''}));};
- const addPayment=(u,i,b,key)=>db.transaction(()=>{const v=getInvoice(u,i),p=payment.parse(b);if(key){if(typeof key!=='string'||key.length>150)fail('Invalid idempotency key');const existing=db.prepare('SELECT * FROM payments WHERE invoiceId=? AND requestKey=?').get(i,key);if(existing){if(Object.keys(p).some(k=>existing[k]!==p[k]))fail('Idempotency key already used',409);return existing;}}date(p.paymentDate);if(v.status!=='issued'||p.amount>v.balanceDue||p.paymentDate>today()||p.paymentDate<v.issueDate)fail('Invalid payment for this invoice',409);const n=db.prepare('INSERT INTO payments(invoiceId,amount,paymentDate,method,reference,notes,requestKey) VALUES(?,?,?,?,?,?,?)').run(i,p.amount,p.paymentDate,p.method,p.reference,p.notes,key||null).lastInsertRowid;return db.prepare('SELECT * FROM payments WHERE id=?').get(n);}).immediate();
- const start=period=>{if(period==='all')return '0000-01-01';const days={'7d':7,'30d':30,'90d':90,'1y':365}[period||'30d'];if(!days)fail('Invalid period');const d=new Date(today()+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-days+1);return d.toISOString().slice(0,10);};const sum=(a,k)=>a.reduce((s,x)=>s+x[k],0);
- return {getBusiness,updateBusiness(u,b){const v=business.parse({...getBusiness(u),...b});db.prepare('UPDATE businesses SET profile=?,updatedAt=CURRENT_TIMESTAMP WHERE userId=?').run(JSON.stringify(v),u);return getBusiness(u);},customers,products,getInvoice,listInvoices,save,issue,duplicate(u,i){const v=getInvoice(u,i);return save(u,null,v);},deleteInvoice(u,i){return db.transaction(()=>{if(owned('invoices',u,i).status!=='draft')fail('Issued invoices cannot be deleted',409);db.prepare('DELETE FROM invoices WHERE id=?').run(i);return {id:i};}).immediate();},listPayments,addPayment,summary(u,p){const a=listInvoices(u),issued=a.filter(x=>x.status==='issued'),over=issued.filter(x=>x.isOverdue),payments=listPayments(u).filter(x=>x.paymentDate>=start(p));return {totalRevenue:sum(payments,'amount'),outstandingAmount:sum(issued,'balanceDue'),totalInvoices:a.filter(x=>x.createdAt.slice(0,10)>=start(p)).length,overdueInvoices:over.length,overdueAmount:sum(over,'balanceDue'),totalCustomers:customers.list(u).length,draftInvoices:a.filter(x=>x.status==='draft').length,paidInvoices:issued.filter(x=>x.paymentStatus==='paid').length};},revenue(u,p){const groups={};for(const x of listPayments(u))if(x.paymentDate>=start(p))groups[x.paymentDate]=(groups[x.paymentDate]||0)+x.amount;return Object.entries(groups).sort().map(([label,revenue])=>({label,revenue}));},overview(u){const out={paid:0,partial:0,unpaid:0,overdue:0};for(const x of listInvoices(u))if(x.status==='issued')out[x.paymentStatus==='paid'?'paid':x.isOverdue?'overdue':x.paymentStatus]++;return out;}};
+
+export function controllers(db) {
+    const NOW = `to_char(
+        CURRENT_TIMESTAMP AT TIME ZONE 'UTC',
+        'YYYY-MM-DD HH24:MI:SS'
+    )`;
+
+    const parse = r => ({
+        ...JSON.parse(r.data),
+        id: r.id,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt
+    });
+
+    // Verify ownership of database records.
+    async function owned(table, u, i, conn = db, lock = false) {
+        if (!['customers', 'products', 'invoices'].includes(table)) {
+            throw new Error('Invalid table');
+        }
+
+        const r = await conn.get(
+            `SELECT * FROM ${table}
+             WHERE id = $1 AND "userId" = $2
+             ${lock ? 'FOR UPDATE' : ''}`,
+            [i, u]
+        );
+
+        if (!r) fail('Record not found', 404);
+
+        return r;
+    }
+
+    // Business profile
+    async function getBusiness(u, conn = db, lock = false) {
+        const r = await conn.get(
+            `SELECT * FROM businesses
+             WHERE "userId" = $1
+             ${lock ? 'FOR UPDATE' : ''}`,
+            [u]
+        );
+
+        if (!r) fail('Business profile not found', 404);
+
+        return {
+            ...business.parse(JSON.parse(r.profile)),
+            id: r.id,
+            userId: u,
+            updatedAt: r.updatedAt
+        };
+    }
+
+    async function updateBusiness(u, b) {
+        return db.transaction(async tx => {
+            const current = await getBusiness(u, tx, true);
+
+            const v = business.parse({
+                ...current,
+                ...b
+            });
+
+            await tx.run(
+                `UPDATE businesses
+                 SET profile = $1,
+                     "updatedAt" = ${NOW}
+                 WHERE "userId" = $2`,
+                [JSON.stringify(v), u]
+            );
+
+            return getBusiness(u, tx);
+        });
+    }
+
+    // Customer and product management
+    function crud(table, schema) {
+        return {
+            async list(u) {
+                const rows = await db.all(
+                    `SELECT * FROM ${table}
+                     WHERE "userId" = $1
+                     ORDER BY id DESC`,
+                    [u]
+                );
+
+                return rows.map(parse);
+            },
+
+            async get(u, i, conn = db) {
+                return parse(
+                    await owned(table, u, i, conn)
+                );
+            },
+
+            async create(u, b) {
+                const v = schema.parse(b);
+
+                const r = await db.get(
+                    `INSERT INTO ${table}
+                        ("userId", data)
+                     VALUES ($1, $2)
+                     RETURNING *`,
+                    [u, JSON.stringify(v)]
+                );
+
+                return parse(r);
+            },
+
+            async update(u, i, b) {
+                return db.transaction(async tx => {
+                    const r = await owned(
+                        table, u, i, tx, true
+                    );
+
+                    const v = schema.parse({
+                        ...JSON.parse(r.data),
+                        ...b
+                    });
+
+                    const updated = await tx.get(
+                        `UPDATE ${table}
+                         SET data = $1,
+                             "updatedAt" = ${NOW}
+                         WHERE id = $2
+                           AND "userId" = $3
+                         RETURNING *`,
+                        [JSON.stringify(v), i, u]
+                    );
+
+                    return parse(updated);
+                });
+            },
+
+            async remove(u, i) {
+                try {
+                    const r = await db.run(
+                        `DELETE FROM ${table}
+                         WHERE id = $1
+                           AND "userId" = $2`,
+                        [i, u]
+                    );
+
+                    if (!r.changes) {
+                        fail('Record not found', 404);
+                    }
+
+                    return { id: i };
+
+                } catch (error) {
+                    if (error.code === '23503') {
+                        fail(
+                            'Record is linked to an invoice',
+                            409
+                        );
+                    }
+
+                    throw error;
+                }
+            }
+        };
+    }
+
+    const customers = crud('customers', customer);
+    const products = crud('products', product);
+
+    // Retrieve complete invoice
+    async function getInvoice(u, i, conn = db) {
+        const r = await owned(
+            'invoices', u, i, conn
+        );
+
+        const v = JSON.parse(r.data);
+
+        const rows = await conn.all(
+            `SELECT * FROM invoice_items
+             WHERE "invoiceId" = $1
+             ORDER BY position, id`,
+            [i]
+        );
+
+        const items = rows.map(x => ({
+            ...JSON.parse(x.data),
+            id: x.id
+        }));
+
+        const paid = await conn.get(
+            `SELECT COALESCE(SUM(amount), 0)::bigint AS n
+             FROM payments
+             WHERE "invoiceId" = $1`,
+            [i]
+        );
+
+        const amountPaid = paid.n;
+        const balanceDue = v.total - amountPaid;
+
+        const c = r.status === 'issued'
+            ? v.customerSnapshot
+            : await customers.get(u, r.customerId, conn);
+
+        return {
+            ...v,
+            id: r.id,
+            customerId: r.customerId,
+            invoiceNumber: r.invoiceNumber,
+            status: r.status,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+            issuedAt: r.issuedAt,
+            items,
+            customerName: c?.name || '',
+            customerEmail: c?.email || '',
+            amountPaid,
+            balanceDue,
+
+            paymentStatus:
+                balanceDue === 0 && r.status === 'issued'
+                    ? 'paid'
+                    : amountPaid > 0
+                        ? 'partial'
+                        : 'unpaid',
+
+            isOverdue:
+                r.status === 'issued' &&
+                balanceDue > 0 &&
+                v.dueDate < today()
+        };
+    }
+
+    // Invoice history
+    async function listInvoices(u) {
+        const rows = await db.all(
+            `SELECT id FROM invoices
+             WHERE "userId" = $1
+             ORDER BY id DESC`,
+            [u]
+        );
+
+        const invoices = [];
+
+        for (const r of rows) {
+            invoices.push(
+                await getInvoice(u, r.id)
+            );
+        }
+
+        return invoices;
+    }
+
+    // Create or update invoice draft
+    async function save(u, i, b) {
+        return db.transaction(async tx => {
+
+            if (i) {
+                const existing = await owned(
+                    'invoices', u, i, tx, true
+                );
+
+                if (existing.status !== 'draft') {
+                    fail(
+                        'Issued invoices cannot be edited',
+                        409
+                    );
+                }
+            }
+
+            const v = invoice.parse(b);
+
+            date(v.issueDate);
+            date(v.dueDate);
+
+            if (v.dueDate < v.issueDate) {
+                fail('Due date precedes issue date');
+            }
+
+            await customers.get(
+                u, v.customerId, tx
+            );
+
+            for (const x of v.items) {
+                if (x.productId) {
+                    await products.get(
+                        u, x.productId, tx
+                    );
+                }
+            }
+
+            const { items, ...totals } = calculate(
+                v.items,
+                v.taxMode
+            );
+
+            const {
+                items: ignored,
+                ...meta
+            } = v;
+
+            const data = JSON.stringify({
+                ...meta,
+                ...totals
+            });
+
+            if (i) {
+                await tx.run(
+                    `UPDATE invoices
+                     SET "customerId" = $1,
+                         data = $2,
+                         "updatedAt" = ${NOW}
+                     WHERE id = $3
+                       AND "userId" = $4`,
+                    [v.customerId, data, i, u]
+                );
+
+                await tx.run(
+                    `DELETE FROM invoice_items
+                     WHERE "invoiceId" = $1`,
+                    [i]
+                );
+
+            } else {
+                const created = await tx.get(
+                    `INSERT INTO invoices
+                        ("userId", "customerId", data)
+                     VALUES ($1, $2, $3)
+                     RETURNING id`,
+                    [u, v.customerId, data]
+                );
+
+                i = created.id;
+            }
+
+            for (let j = 0; j < items.length; j++) {
+                const x = items[j];
+
+                await tx.run(
+                    `INSERT INTO invoice_items
+                        ("invoiceId", "productId",
+                         position, data)
+                     VALUES ($1, $2, $3, $4)`,
+                    [
+                        i,
+                        x.productId ?? null,
+                        j,
+                        JSON.stringify({
+                            ...x,
+                            position: j
+                        })
+                    ]
+                );
+            }
+
+            return getInvoice(u, i, tx);
+        });
+    }
+
+    // Issue invoice and assign unique invoice number
+    async function issue(u, i) {
+        return db.transaction(async tx => {
+
+            const r = await owned(
+                'invoices', u, i, tx, true
+            );
+
+            const v = await getInvoice(u, i, tx);
+
+            if (v.status === 'issued') {
+                return v;
+            }
+
+            const b = await getBusiness(u, tx, true);
+
+            const c = await customers.get(
+                u, v.customerId, tx
+            );
+
+            if (!b.businessName || v.total <= 0) {
+                fail(
+                    'Business name and positive invoice total required'
+                );
+            }
+
+            if (
+                ['intra_state', 'inter_state']
+                    .includes(v.taxMode) &&
+                (
+                    !b.gstin ||
+                    !v.placeOfSupply ||
+                    v.items.some(
+                        x => !/^\d{4}(\d{2}){0,2}$/
+                            .test(x.hsnSac)
+                    )
+                )
+            ) {
+                fail(
+                    'GSTIN, place of supply and valid HSN/SAC required'
+                );
+            }
+
+            const sequence = await tx.get(
+                `UPDATE businesses
+                 SET sequence = sequence + 1
+                 WHERE "userId" = $1
+                 RETURNING sequence`,
+                [u]
+            );
+
+            const number =
+                `${b.invoicePrefix}-` +
+                `${v.issueDate.slice(0, 4)}-` +
+                String(sequence.sequence).padStart(4, '0');
+
+            const data = JSON.stringify({
+                ...JSON.parse(r.data),
+                businessSnapshot: b,
+                customerSnapshot: c
+            });
+
+            await tx.run(
+                `UPDATE invoices
+                 SET status = 'issued',
+                     "invoiceNumber" = $1,
+                     data = $2,
+                     "issuedAt" = ${NOW},
+                     "updatedAt" = ${NOW}
+                 WHERE id = $3
+                   AND "userId" = $4`,
+                [number, data, i, u]
+            );
+
+            return getInvoice(u, i, tx);
+        });
+    }
+
+    // Duplicate existing invoice as draft
+    async function duplicate(u, i) {
+        const v = await getInvoice(u, i);
+
+        return save(u, null, v);
+    }
+
+    // Delete draft invoice
+    async function deleteInvoice(u, i) {
+        return db.transaction(async tx => {
+            const r = await owned(
+                'invoices', u, i, tx, true
+            );
+
+            if (r.status !== 'draft') {
+                fail(
+                    'Issued invoices cannot be deleted',
+                    409
+                );
+            }
+
+            await tx.run(
+                `DELETE FROM invoices
+                 WHERE id = $1
+                   AND "userId" = $2`,
+                [i, u]
+            );
+
+            return { id: i };
+        });
+    }
+
+    // Payment history
+    async function listPayments(u, i) {
+        if (i) {
+            await owned('invoices', u, i);
+        }
+
+        const rows = await db.all(
+            `SELECT
+                 p.*,
+                 i."invoiceNumber",
+                 i."customerId",
+                 i.data AS "invoiceData"
+             FROM payments p
+             JOIN invoices i
+               ON i.id = p."invoiceId"
+             WHERE i."userId" = $1
+             ${i ? 'AND i.id = $2' : ''}
+             ORDER BY p."paymentDate" DESC, p.id DESC`,
+            i ? [u, i] : [u]
+        );
+
+        return rows.map(
+            ({ invoiceData, requestKey, ...p }) => ({
+                ...p,
+                customerName:
+                    JSON.parse(invoiceData)
+                        .customerSnapshot?.name || ''
+            })
+        );
+    }
+
+    // Record full or partial payment
+    async function addPayment(u, i, b, key) {
+        const p = payment.parse(b);
+
+        return db.transaction(async tx => {
+
+            // Serialize payments for the same invoice.
+            await owned(
+                'invoices', u, i, tx, true
+            );
+
+            const v = await getInvoice(u, i, tx);
+
+            if (key) {
+                if (
+                    typeof key !== 'string' ||
+                    key.length > 150
+                ) {
+                    fail('Invalid idempotency key');
+                }
+
+                const existing = await tx.get(
+                    `SELECT * FROM payments
+                     WHERE "invoiceId" = $1
+                       AND "requestKey" = $2`,
+                    [i, key]
+                );
+
+                if (existing) {
+                    if (
+                        Object.keys(p).some(
+                            k => existing[k] !== p[k]
+                        )
+                    ) {
+                        fail(
+                            'Idempotency key already used',
+                            409
+                        );
+                    }
+
+                    return existing;
+                }
+            }
+
+            date(p.paymentDate);
+
+            if (
+                v.status !== 'issued' ||
+                p.amount > v.balanceDue ||
+                p.paymentDate > today() ||
+                p.paymentDate < v.issueDate
+            ) {
+                fail(
+                    'Invalid payment for this invoice',
+                    409
+                );
+            }
+
+            return tx.get(
+                `INSERT INTO payments (
+                    "invoiceId",
+                    amount,
+                    "paymentDate",
+                    method,
+                    reference,
+                    notes,
+                    "requestKey"
+                 )
+                 VALUES (
+                    $1, $2, $3, $4, $5, $6, $7
+                 )
+                 RETURNING *`,
+                [
+                    i,
+                    p.amount,
+                    p.paymentDate,
+                    p.method,
+                    p.reference,
+                    p.notes,
+                    key || null
+                ]
+            );
+        });
+    }
+
+    // Dashboard date filters
+    function start(period) {
+        if (period === 'all') {
+            return '0000-01-01';
+        }
+
+        const days = {
+            '7d': 7,
+            '30d': 30,
+            '90d': 90,
+            '1y': 365
+        }[period || '30d'];
+
+        if (!days) fail('Invalid period');
+
+        const d = new Date(
+            today() + 'T00:00:00Z'
+        );
+
+        d.setUTCDate(
+            d.getUTCDate() - days + 1
+        );
+
+        return d.toISOString().slice(0, 10);
+    }
+
+    function safeAdd(a, b) {
+        const result = a + b;
+
+        if (!Number.isSafeInteger(result)) {
+            fail('Amount exceeds safe limit');
+        }
+
+        return result;
+    }
+
+    const sum = (a, k) => a.reduce(
+        (s, x) => safeAdd(s, x[k]),
+        0
+    );
+
+    // Dashboard statistics
+    async function summary(u, p) {
+        const from = start(p);
+
+        const [a, allPayments, allCustomers] =
+            await Promise.all([
+                listInvoices(u),
+                listPayments(u),
+                customers.list(u)
+            ]);
+
+        const issued = a.filter(
+            x => x.status === 'issued'
+        );
+
+        const over = issued.filter(
+            x => x.isOverdue
+        );
+
+        const payments = allPayments.filter(
+            x => x.paymentDate >= from
+        );
+
+        return {
+            totalRevenue: sum(payments, 'amount'),
+
+            outstandingAmount:
+                sum(issued, 'balanceDue'),
+
+            totalInvoices: a.filter(
+                x => x.createdAt.slice(0, 10) >= from
+            ).length,
+
+            overdueInvoices: over.length,
+
+            overdueAmount:
+                sum(over, 'balanceDue'),
+
+            totalCustomers: allCustomers.length,
+
+            draftInvoices: a.filter(
+                x => x.status === 'draft'
+            ).length,
+
+            paidInvoices: issued.filter(
+                x => x.paymentStatus === 'paid'
+            ).length
+        };
+    }
+
+    // Revenue chart
+    async function revenue(u, p) {
+        const from = start(p);
+        const groups = {};
+
+        const payments = await listPayments(u);
+
+        for (const x of payments) {
+            if (x.paymentDate >= from) {
+                groups[x.paymentDate] = safeAdd(
+                    groups[x.paymentDate] || 0,
+                    x.amount
+                );
+            }
+        }
+
+        return Object.entries(groups)
+            .sort()
+            .map(([label, revenue]) => ({
+                label,
+                revenue
+            }));
+    }
+
+    // Payment distribution chart
+    async function overview(u) {
+        const out = {
+            paid: 0,
+            partial: 0,
+            unpaid: 0,
+            overdue: 0
+        };
+
+        const invoices = await listInvoices(u);
+
+        for (const x of invoices) {
+            if (x.status === 'issued') {
+                const status =
+                    x.paymentStatus === 'paid'
+                        ? 'paid'
+                        : x.isOverdue
+                            ? 'overdue'
+                            : x.paymentStatus;
+
+                out[status]++;
+            }
+        }
+
+        return out;
+    }
+
+    return {
+        getBusiness,
+        updateBusiness,
+        customers,
+        products,
+        getInvoice,
+        listInvoices,
+        save,
+        issue,
+        duplicate,
+        deleteInvoice,
+        listPayments,
+        addPayment,
+        summary,
+        revenue,
+        overview
+    };
 }
