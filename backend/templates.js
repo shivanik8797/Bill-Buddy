@@ -1,0 +1,1 @@
+export const templates={classic:{accent:'#24211e',header:'#f0ede8',ink:'#24211e'},executive:{accent:'#26384a',header:'#26384a',ink:'#ffffff'},modern:{accent:'#c76d3a',header:'#c76d3a',ink:'#ffffff'},creative:{accent:'#426b65',header:'#f3ebdd',ink:'#24211e'}};
